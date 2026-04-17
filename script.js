@@ -14,6 +14,10 @@ document.body.appendChild(debugEl);
 
 // 3D Engine state
 let scene, camera, renderer, earth;
+let atmosphere, stars, auraParticles; // Added visual elements
+let trailMeshes = [];
+let trailIndex = 0;
+const maxTrail = 40;
 const LERP_FACTOR = 0.15;
 
 // Logical state
@@ -66,11 +70,14 @@ function initThree() {
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.setPixelRatio(window.devicePixelRatio);
 
-    // Lighting
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+    // Lighting Upgrade
+    const ambientLight = new THREE.AmbientLight(0x404040, 0.4); // Cooler ambient
     scene.add(ambientLight);
+    
+    const hemiLight = new THREE.HemisphereLight(0xebf2ff, 0x080820, 1.2); // Sky / Ground atmospheric lighting
+    scene.add(hemiLight);
 
-    const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
+    const directionalLight = new THREE.DirectionalLight(0xffffff, 2.5); // Stronger sun-like light
     directionalLight.position.set(5, 3, 5);
     scene.add(directionalLight);
 
@@ -81,13 +88,117 @@ function initThree() {
     const textureLoader = new THREE.TextureLoader();
     const earthTexture = textureLoader.load('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg');
     
+    // Earth Material Upgrade
     const material = new THREE.MeshPhongMaterial({ 
         map: earthTexture,
-        shininess: 10
+        shininess: 30, // Increased shininess
+        specular: new THREE.Color(0x333333), // Specular highlight
+        emissive: new THREE.Color(0x112244), // Subtle emissive glow
+        emissiveIntensity: 0.2
     });
     
     earth = new THREE.Mesh(geometry, material);
     scene.add(earth);
+
+    // 1 & 2. Earth Glow (Atmosphere / Fresnel Aura Effect)
+    const atmosphereGeo = new THREE.SphereGeometry(1.5 * 1.1, 64, 64);
+    
+    // Custom Shader for Edge Glow / Fresnel
+    const vertexShader = `
+        varying vec3 vNormal;
+        void main() {
+            vNormal = normalize(normalMatrix * normal);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    `;
+    const fragmentShader = `
+        uniform float time;
+        varying vec3 vNormal;
+        void main() {
+            float intensity = pow(0.6 - dot(vNormal, vec3(0, 0, 1.0)), 2.5);
+            float pulse = 1.0 + 0.3 * sin(time * 3.0); // Breathing effect multiplier
+            gl_FragColor = vec4(0.3, 0.6, 1.0, 1.0) * intensity * pulse;
+        }
+    `;
+
+    const atmosphereMat = new THREE.ShaderMaterial({
+        uniforms: { time: { value: 0.0 } },
+        vertexShader,
+        fragmentShader,
+        blending: THREE.AdditiveBlending,
+        side: THREE.BackSide,
+        transparent: true,
+        depthWrite: false
+    });
+
+    atmosphere = new THREE.Mesh(atmosphereGeo, atmosphereMat);
+    // Add to earth so it transforms automatically with it
+    earth.add(atmosphere);
+
+    // --- Trail Effect Implementation ---
+    const trailGeo = new THREE.SphereGeometry(0.12, 16, 16);
+    const trailMat = new THREE.MeshBasicMaterial({
+        color: 0x44ccff,
+        transparent: true,
+        opacity: 0.6,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+    
+    for(let i = 0; i < maxTrail; i++) {
+        const mesh = new THREE.Mesh(trailGeo, trailMat);
+        mesh.visible = false;
+        scene.add(mesh); // Add to scene (not earth) so trails stay behind as earth moves
+        trailMeshes.push({ mesh: mesh, life: 0 });
+    }
+    // -----------------------------------
+
+    // 4. Starfield Background
+    const starsGeometry = new THREE.BufferGeometry();
+    const starsMaterial = new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: 0.1,
+        transparent: true,
+        opacity: 0.8,
+        sizeAttenuation: true
+    });
+
+    const starsVertices = [];
+    for(let i = 0; i < 2000; i++) {
+        const x = (Math.random() - 0.5) * 200;
+        const y = (Math.random() - 0.5) * 200;
+        const z = -20 - Math.random() * 100; // Place behind the earth
+        starsVertices.push(x, y, z);
+    }
+    starsGeometry.setAttribute('position', new THREE.Float32BufferAttribute(starsVertices, 3));
+    stars = new THREE.Points(starsGeometry, starsMaterial);
+    scene.add(stars);
+
+    // 7. Floating Aura Particles (Orbiting Earth)
+    const auraGeo = new THREE.BufferGeometry();
+    const auraMat = new THREE.PointsMaterial({
+        color: 0x44aaff,
+        size: 0.05,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
+        opacity: 0.6
+    });
+
+    const auraVertices = [];
+    for(let i = 0; i < 150; i++) {
+        // Spherical distribution around earth
+        const r = 1.6 + Math.random() * 0.8;
+        const theta = Math.random() * 2 * Math.PI;
+        const phi = Math.acos((Math.random() * 2) - 1);
+        
+        const x = r * Math.sin(phi) * Math.cos(theta);
+        const y = r * Math.sin(phi) * Math.sin(theta);
+        const z = r * Math.cos(phi);
+        auraVertices.push(x, y, z);
+    }
+    auraGeo.setAttribute('position', new THREE.Float32BufferAttribute(auraVertices, 3));
+    auraParticles = new THREE.Points(auraGeo, auraMat);
+    earth.add(auraParticles);
 
     window.addEventListener('resize', onWindowResize, false);
     
@@ -298,6 +409,52 @@ function animate() {
 
         earth.rotation.y += 0.002 + velocityRotation.y; // Base constant spin + hand spin
         earth.rotation.x = THREE.MathUtils.lerp(earth.rotation.x, currentRotation.x, LERP_FACTOR);
+
+        // Update breathing atmosphere glow
+        if (atmosphere) {
+            atmosphere.material.uniforms.time.value = Date.now() * 0.001;
+        }
+
+        // 8. Smooth Visual Polish - Floating/pulsing Aura Particles
+        if(auraParticles) {
+            auraParticles.rotation.y -= 0.001; // Orbit backward slowly
+            auraParticles.rotation.x += 0.0005;
+            
+            // Pulsing opacity effect
+            const pulse = (Math.sin(Date.now() * 0.001) + 1) / 2; // 0.0 to 1.0
+            auraParticles.material.opacity = 0.3 + (pulse * 0.5); // 0.3 to 0.8 pulse
+        }
+
+        // Slowly drift stars background
+        if(stars) {
+            stars.rotation.y += 0.0002;
+        }
+
+        // --- Magic Trail Effect Logic ---
+        if (isEarthVisible && currentEarthVisibility > 0.5) {
+            // Spawn new trail particles
+            const t = trailMeshes[trailIndex];
+            t.mesh.position.copy(earth.position);
+            // Slight random scatter
+            t.mesh.position.x += (Math.random() - 0.5) * 0.8;
+            t.mesh.position.y += (Math.random() - 0.5) * 0.8;
+            t.mesh.position.z += (Math.random() - 0.5) * 0.8;
+            t.life = 1.0;
+            t.mesh.visible = true;
+            
+            trailIndex = (trailIndex + 1) % maxTrail;
+        }
+        
+        // Update and shrink existing trails
+        for(let i = 0; i < maxTrail; i++) {
+            const t = trailMeshes[i];
+            if (t.life > 0) {
+                t.life -= 0.03; // Decay rate
+                t.mesh.scale.setScalar(Math.max(0, t.life * currentScale * 0.8)); // Sync with earth scale
+                if (t.life <= 0) t.mesh.visible = false;
+            }
+        }
+        // --------------------------------
 
         // Smooth Position
         earth.position.lerp(targetPosition, 0.15);
